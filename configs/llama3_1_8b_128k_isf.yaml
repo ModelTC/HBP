@@ -1,0 +1,162 @@
+runtime:
+  seed: &seed 42
+  deepspeed: True
+  gradient_checkpointing: True
+  gradient_accumulation_steps: &gas 1
+  train_micro_batch_size: &train_micro_batch_size 1
+  bf16: &bf16 True
+  fp16: &fp16 False
+  sp: 8
+
+deepspeed:
+  enabled: True
+  config:
+    zero_optimization:
+      stage: 1
+      allgather_partitions: true
+      allgather_bucket_size: 1.0e+8
+      overlap_comm: false
+      reduce_scatter: true
+      reduce_bucket_size: 1.0e+8
+      contiguous_gradients: true
+      sub_group_size: 1.0e+9
+      stage3_prefetch_bucket_size: 1.0e+8
+      stage3_max_live_parameters: 1.0e+8
+      stage3_max_reuse_distance: 1.0e+8
+      stage3_gather_16bit_weights_on_model_save: true
+    bf16:
+      enabled: *bf16
+    fp16:
+      enabled: *fp16
+      loss_scale: 0
+      loss_scale_window: 100
+      initial_scale_power: 16
+      hysteresis: 2
+      min_loss_scale: 1.0e-10
+    steps_per_print: 2000
+    gradient_clipping: 1.0
+    wall_clock_breakdown: False
+    zero_allow_untested_optimizer: true
+
+tokenizer:
+  type: LlamaTokenizerFast #PreTrainedTokenizerFast 
+  kwargs:
+    tokenizer_name_or_path: llama3_tokenizer
+  pad_vocab_size_to: 128256
+  make_vocab_size_divisible_by: 8
+
+
+parser: &tokenization
+  type: intern_tools
+  kwargs:
+    with_tokenizer: True
+    max_seq_length: &train_seq_length 131072
+    use_system: True
+    use_knowledge: False
+    use_interpreter: False
+    drop_meta: True
+
+data:
+  data_types: [train]
+  train:
+    dataset:
+      type: packed_with_group_sampler
+      kwargs:
+        dataset:
+          type: base_nlp_json
+          kwargs:
+            json_file:
+              - tulu3.jsonl
+              - longcite_2.2k.jsonl
+            transformer: [*tokenization]
+            json_type: line
+        sample_info_path: data_llama3_1_tulu3_longcite2.2k_128k_info.pkl  # the path of data info file including out_idx, token_num and rsp_token_num of single data
+        packed_length: &packed_length [131072]                            # the limit length of packing, eg: [16384, 131072]
+        packed_length_thresh: [130816]                                    # the thresh length of packing, eg: [16256, 130816]
+        sp_sizes: [8]                                                     # the sp of different packing group, eg: [1, 8], 1 note sp is False
+        balance_data: False
+        pack_strategy:
+          type: isf                                                       # the strategy of packing, eg: isf, ffd, ffs, bfs
+          kwargs:
+            iter_time: 100
+        worker: 32
+        greedy: False                                                     # wheather to use small group to pack large group
+        micro_batch_size: *train_micro_batch_size
+        epoch: 2
+        cl_iter: -1                                                   # use easy first then hard 
+    batch_sampler:
+     type: dist_sequential #group_random
+     kwargs:
+       micro_batch_size: *train_micro_batch_size
+       #global_batch_size: *train_global_batch_size
+    batch_collector:
+      type: packed_align
+      kwargs:
+        alignments: *packed_length
+        max_seq_length: *train_seq_length
+    data_loader:
+      type: base
+      kwargs:
+        num_workers: 8
+        pin_memory: True
+        seed: *seed
+
+trainer:
+  epoch: 1
+  optimizer:
+    type: AdamW      # apex FusedAdam
+    kwargs:
+      lr: 1.e-5
+      weight_decay: 0.
+      betas: [0.9, 0.95]
+      eps: 1.e-8
+      fused: True
+  lr_scheduler:
+    type: hf_cosine
+    kwargs:
+      warmup_steps: 10
+  loss_granularity: naive
+
+saver:
+  enabled: True
+  save_interval: 5000
+  save_path: checkpoints_base/llama3.1_ifs
+  save_mode: huggingface
+  save_optim: True
+  save_rng_state: True
+
+loader:
+  enabled: False
+  load_path: checkpoints/hf/checkpoint-500
+  load_mode: deepspeed
+  load_optim: True
+  load_rng_state: True
+
+
+hooks:
+  - type: hf_train_val_logger
+    kwargs:
+      log_interval: 1
+      tensorboard: False
+  - type: dynamic_checkpoint
+    kwargs:
+        enable: False
+        debug_freq: 10
+        strategy:
+          type: predefine
+          kwargs:
+            size_map:
+              512: 0 
+              1024: 0
+              2048: 0
+              4096: 0
+              8192: 0
+              32768: 0
+
+model:
+  type: Llama3ForCausalLM
+  kwargs:
+    model_name_or_path: Meta-Llama-3.1-8B
+    torch_dtype: bfloat16
+
+
